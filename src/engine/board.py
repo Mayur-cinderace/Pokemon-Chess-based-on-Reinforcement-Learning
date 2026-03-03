@@ -1,6 +1,7 @@
 """
 Pokemon Chess - Board Engine
 Handles: board state, legal moves, combat resolution, ability effects, turn management
+Supports all 18 Pokemon types via ALL_TEAM_FACTORIES.
 """
 
 from __future__ import annotations
@@ -8,7 +9,8 @@ import copy
 from typing import Optional, List, Tuple, Dict
 from enum import Enum
 from .pokemon import (
-    PokemonPiece, ChessRole, Type, FIRE_TEAM_FACTORY, WATER_TEAM_FACTORY,
+    PokemonPiece, ChessRole, Type,
+    FIRE_TEAM_FACTORY, WATER_TEAM_FACTORY, ALL_TEAM_FACTORIES,
     get_type_multiplier
 )
 
@@ -16,74 +18,86 @@ Pos = Tuple[int, int]   # (row, col) 0-indexed, row 0 = top
 
 
 class ActionType(Enum):
-    MOVE = "move"
-    ATTACK = "attack"
+    MOVE    = "move"
+    ATTACK  = "attack"
     ABILITY = "ability"
 
 
 class GameStatus(Enum):
-    ONGOING = "ongoing"
-    FIRE_WINS = "fire_wins"
+    ONGOING    = "ongoing"
+    FIRE_WINS  = "fire_wins"
     WATER_WINS = "water_wins"
-    DRAW = "draw"
+    TEAM1_WINS = "team1_wins"
+    TEAM2_WINS = "team2_wins"
+    DRAW       = "draw"
 
 
 class Action:
     def __init__(self, action_type: ActionType, from_pos: Pos, to_pos: Pos):
         self.action_type = action_type
-        self.from_pos = from_pos
-        self.to_pos = to_pos
+        self.from_pos    = from_pos
+        self.to_pos      = to_pos
 
     def __repr__(self):
         return f"Action({self.action_type.value} {self.from_pos}->{self.to_pos})"
 
     def to_dict(self):
-        return {
-            "type": self.action_type.value,
-            "from": self.from_pos,
-            "to": self.to_pos
-        }
+        return {"type": self.action_type.value, "from": self.from_pos, "to": self.to_pos}
 
 
 class Board:
     SIZE = 8
 
-    def __init__(self):
+    def __init__(self, team1_type: Type = Type.FIRE, team2_type: Type = Type.WATER):
+        """
+        team1 = bottom (rows 6-7), starts first  — historically "fire"
+        team2 = top    (rows 0-1)                 — historically "water"
+        """
+        self.team1_type: Type = team1_type
+        self.team2_type: Type = team2_type
+        self.team1_name: str  = team1_type.value   # e.g. "fire", "grass", …
+        self.team2_name: str  = team2_type.value
+
         self.grid: Dict[Pos, Optional[PokemonPiece]] = {}
-        self.turn: str = "fire"          # "fire" or "water"
+        self.turn: str       = self.team1_name
         self.turn_number: int = 0
-        self.history: List[dict] = []    # for RL replay buffer
-        self.terrain: Dict[Pos, str] = {}  # "mud", etc.
+        self.history: List[dict] = []
+        self.terrain: Dict[Pos, str] = {}
         self.terrain_turns: Dict[Pos, int] = {}
         self._setup_board()
 
+    # ── Public helpers used by Game ──────────────────────────────────────
+
+    @property
+    def team_names(self) -> Tuple[str, str]:
+        return self.team1_name, self.team2_name
+
+    def opponent(self, team: str) -> str:
+        return self.team2_name if team == self.team1_name else self.team1_name
+
+    # ── Board setup ─────────────────────────────────────────────────────
+
     def _setup_board(self):
-        """Place all pieces in standard chess starting positions."""
-        # Water team (top, rows 0-1)
-        back_row_w = [ChessRole.ROOK, ChessRole.KNIGHT, ChessRole.BISHOP,
-                      ChessRole.QUEEN, ChessRole.KING, ChessRole.BISHOP,
-                      ChessRole.KNIGHT, ChessRole.ROOK]
-        for col, role in enumerate(back_row_w):
-            piece = WATER_TEAM_FACTORY[role](team="water")
-            self.grid[(0, col)] = piece
+        factory1 = ALL_TEAM_FACTORIES.get(self.team1_type, FIRE_TEAM_FACTORY)
+        factory2 = ALL_TEAM_FACTORIES.get(self.team2_type, WATER_TEAM_FACTORY)
 
+        back_row = [ChessRole.ROOK, ChessRole.KNIGHT, ChessRole.BISHOP,
+                    ChessRole.QUEEN, ChessRole.KING, ChessRole.BISHOP,
+                    ChessRole.KNIGHT, ChessRole.ROOK]
+
+        # team2 — top (rows 0-1)
+        for col, role in enumerate(back_row):
+            self.grid[(0, col)] = factory2[role](team=self.team2_name)
         for col in range(self.SIZE):
-            piece = WATER_TEAM_FACTORY[ChessRole.PAWN](team="water")
-            self.grid[(1, col)] = piece
+            self.grid[(1, col)] = factory2[ChessRole.PAWN](team=self.team2_name)
 
-        # Fire team (bottom, rows 6-7)
-        back_row_f = [ChessRole.ROOK, ChessRole.KNIGHT, ChessRole.BISHOP,
-                      ChessRole.QUEEN, ChessRole.KING, ChessRole.BISHOP,
-                      ChessRole.KNIGHT, ChessRole.ROOK]
-        for col, role in enumerate(back_row_f):
-            piece = FIRE_TEAM_FACTORY[role](team="fire")
-            self.grid[(7, col)] = piece
-
+        # team1 — bottom (rows 6-7)
+        for col, role in enumerate(back_row):
+            self.grid[(7, col)] = factory1[role](team=self.team1_name)
         for col in range(self.SIZE):
-            piece = FIRE_TEAM_FACTORY[ChessRole.PAWN](team="fire")
-            self.grid[(6, col)] = piece
+            self.grid[(6, col)] = factory1[ChessRole.PAWN](team=self.team1_name)
 
-    # ─── Board helpers ───────────────────────────────────────────────────
+    # ── Board helpers ────────────────────────────────────────────────────
 
     def get(self, pos: Pos) -> Optional[PokemonPiece]:
         return self.grid.get(pos)
@@ -104,7 +118,7 @@ class Board:
                 return pos
         return None
 
-    # ─── Legal move generation ───────────────────────────────────────────
+    # ── Legal move generation ────────────────────────────────────────────
 
     def legal_actions(self, team: Optional[str] = None) -> List[Action]:
         team = team or self.turn
@@ -121,7 +135,7 @@ class Board:
         r, c = pos
         moves = []
 
-        def add(to_pos, atype=ActionType.MOVE):
+        def add(to_pos):
             if self.in_bounds(to_pos):
                 target = self.get(to_pos)
                 if target is None:
@@ -142,19 +156,17 @@ class Board:
                     break
                 nr += dr; nc += dc
 
-        direction = -1 if piece.team == "fire" else 1  # fire moves up (row-), water moves down (row+)
+        # team1 (bottom) moves up (row-), team2 (top) moves down (row+)
+        direction = -1 if piece.team == self.team1_name else 1
 
         if piece.role == ChessRole.PAWN:
-            # Forward move
             fwd = (r + direction, c)
             if self.in_bounds(fwd) and self.is_empty(fwd):
                 moves.append(Action(ActionType.MOVE, pos, fwd))
-                # Double step from start
-                start_row = 6 if piece.team == "fire" else 1
+                start_row = 6 if piece.team == self.team1_name else 1
                 dbl = (r + 2 * direction, c)
                 if r == start_row and self.is_empty(dbl):
                     moves.append(Action(ActionType.MOVE, pos, dbl))
-            # Diagonal captures
             for dc in [-1, 1]:
                 diag = (r + direction, c + dc)
                 if self.in_bounds(diag):
@@ -181,51 +193,43 @@ class Board:
         elif piece.role == ChessRole.KING:
             for dr in [-1,0,1]:
                 for dc in [-1,0,1]:
-                    if dr == 0 and dc == 0:
-                        continue
+                    if dr == 0 and dc == 0: continue
                     add((r+dr, c+dc))
 
         return moves
 
     def _ability_targets(self, pos: Pos, piece: PokemonPiece) -> List[Action]:
-        """Generate ability-use actions based on piece role."""
         r, c = pos
         targets = []
-        ability = piece.ability
-        enemies = [(p2, pc) for p2, pc in self.grid.items() if pc and pc.team != piece.team]
+        ability  = piece.ability
+        enemies  = [(p2, pc) for p2, pc in self.grid.items() if pc and pc.team != piece.team]
 
         if piece.role == ChessRole.PAWN:
-            # Ember Dash / Withdraw Shell: target self or adjacent forward
-            direction = -1 if piece.team == "fire" else 1
-            t = (r + direction, c)
-            if piece.team == "fire":  # Ember Dash - targets enemy
-                for ep, ec in enemies:
+            direction = -1 if piece.team == self.team1_name else 1
+            if piece.ability.shield:
+                targets.append(Action(ActionType.ABILITY, pos, pos))
+            else:
+                for ep, _ in enemies:
                     if abs(ep[0]-r) <= 2 and abs(ep[1]-c) == 0:
                         targets.append(Action(ActionType.ABILITY, pos, ep))
-            else:  # Withdraw Shell - self target
-                targets.append(Action(ActionType.ABILITY, pos, pos))
 
         elif piece.role == ChessRole.KING:
-            # AOE: targets adjacent squares with enemies
-            for ep, ec in enemies:
+            for ep, _ in enemies:
                 if abs(ep[0]-r) <= 1 and abs(ep[1]-c) <= 1:
                     targets.append(Action(ActionType.ABILITY, pos, ep))
-            if not targets:  # still register ability so RL can attempt it
+            if not targets:
                 targets.append(Action(ActionType.ABILITY, pos, pos))
 
         elif piece.role in (ChessRole.QUEEN, ChessRole.BISHOP):
-            # Ranged: any visible enemy
-            for ep, ec in enemies:
+            for ep, _ in enemies:
                 targets.append(Action(ActionType.ABILITY, pos, ep))
 
         elif piece.role == ChessRole.ROOK:
-            # Charge: same row or col
-            for ep, ec in enemies:
+            for ep, _ in enemies:
                 if ep[0] == r or ep[1] == c:
                     targets.append(Action(ActionType.ABILITY, pos, ep))
 
         elif piece.role == ChessRole.KNIGHT:
-            # Jump: L-shape reach (same as move but only enemies)
             for dr, dc in [(-2,-1),(-2,1),(-1,-2),(-1,2),(1,-2),(1,2),(2,-1),(2,1)]:
                 tp = (r+dr, c+dc)
                 if self.in_bounds(tp):
@@ -235,12 +239,11 @@ class Board:
 
         return targets
 
-    # ─── Action resolution ───────────────────────────────────────────────
+    # ── Action resolution ────────────────────────────────────────────────
 
-    def apply_action(self, action: Action) -> dict:
-        """Execute an action, resolve combat/ability, return event log."""
+    def apply_action(self, action: Action) -> list:
         events = []
-        piece = self.get(action.from_pos)
+        piece  = self.get(action.from_pos)
         target = self.get(action.to_pos)
 
         if action.action_type == ActionType.MOVE:
@@ -248,13 +251,11 @@ class Board:
             del self.grid[action.from_pos]
             events.append({"event": "move", "piece": piece.name,
                            "from": action.from_pos, "to": action.to_pos})
-            # Terrain damage
             if action.to_pos in self.terrain and self.terrain[action.to_pos] == "mud":
                 piece.take_damage(5, Type.WATER)
                 events.append({"event": "terrain_damage", "piece": piece.name, "damage": 5})
 
         elif action.action_type == ActionType.ATTACK:
-            dmg = piece.take_damage.__func__  # dummy ref; we call directly
             effective_dmg = target.take_damage(piece.attack, piece.poke_type)
             events.append({"event": "attack", "attacker": piece.name,
                            "defender": target.name, "damage": effective_dmg,
@@ -264,7 +265,6 @@ class Board:
                 events.append({"event": "captured", "piece": target.name})
                 self.grid[action.to_pos] = piece
                 del self.grid[action.from_pos]
-            # Pawn promotion
             self._check_promotion(action.to_pos if not target.is_alive else action.from_pos)
 
         elif action.action_type == ActionType.ABILITY:
@@ -274,26 +274,23 @@ class Board:
         self.history.append({"turn": self.turn_number, "action": action.to_dict(), "events": events})
         return events
 
-    def _resolve_ability(self, action: Action, piece: PokemonPiece, target: Optional[PokemonPiece]) -> list:
+    def _resolve_ability(self, action: Action, piece: PokemonPiece,
+                         target: Optional[PokemonPiece]) -> list:
         events = []
         ab = piece.ability
 
-        # Heal self (Primarina)
         if ab.heal_amount > 0:
             piece.heal(ab.heal_amount)
             piece.status = None
             events.append({"event": "heal", "piece": piece.name, "amount": ab.heal_amount})
 
-        # Shield (Squirtle)
         if ab.shield:
             piece.defense += 5
             events.append({"event": "shield", "piece": piece.name})
 
         if target and target.team != piece.team:
-            # Damage bonus
             if ab.damage_bonus > 0:
                 if piece.name == "Greninja":
-                    # Double hit ignoring defense
                     dmg = int(piece.attack * get_type_multiplier(piece.poke_type, target.poke_type)) * 2
                     target.current_hp = max(0, target.current_hp - dmg)
                     events.append({"event": "ability_hit", "ability": ab.name,
@@ -303,53 +300,58 @@ class Board:
                     events.append({"event": "ability_hit", "ability": ab.name,
                                    "target": target.name, "damage": dmg})
 
-            # Burn status
             if ab.burn and not target.status:
                 target.status = "burned"
                 target.status_turns = 3 if piece.name == "Salazzle" else 2
-                target.defense = max(0, target.defense - (target.defense // 2) if piece.name == "Salazzle" else target.defense)
+                if piece.name == "Salazzle":
+                    target.defense = max(0, target.defense - target.defense // 2)
                 events.append({"event": "status", "target": target.name, "status": "burned"})
 
-            # Freeze
             if ab.freeze and not target.status:
                 target.status = "frozen"
                 target.status_turns = 1
                 events.append({"event": "status", "target": target.name, "status": "frozen"})
 
-            # Pushback
             if ab.pushback:
                 self._pushback(action.to_pos, action.from_pos, target)
                 events.append({"event": "pushback", "target": target.name})
 
-            # Terrain (Swampert)
             if piece.name == "Swampert":
                 self.terrain[action.to_pos] = "mud"
                 self.terrain_turns[action.to_pos] = 3
                 events.append({"event": "terrain", "pos": action.to_pos, "type": "mud"})
 
-            # Remove dead
             if target and not target.is_alive:
-                del self.grid[action.to_pos]
+                if action.to_pos in self.grid:
+                    del self.grid[action.to_pos]
                 events.append({"event": "captured", "piece": target.name})
 
-        # AOE (Entei, Kyogre)
         if ab.aoe:
             r, c = action.from_pos
             for pos, pc in list(self.grid.items()):
                 if pc and pc.team != piece.team:
-                    if piece.name == "Kyogre":
-                        if pos[0] == r or pos[1] == c:
-                            dmg = pc.take_damage(piece.attack + ab.damage_bonus, piece.poke_type)
-                            events.append({"event": "aoe_hit", "target": pc.name, "damage": dmg})
-                    else:  # Entei - adjacent
+                    if piece.role == ChessRole.KING:
                         if abs(pos[0]-r) <= 1 and abs(pos[1]-c) <= 1:
                             if ab.burn and not pc.status:
                                 pc.status = "burned"; pc.status_turns = 2
-                            events.append({"event": "aoe_burn", "target": pc.name})
-            # Remove dead
+                                events.append({"event": "aoe_burn", "target": pc.name})
+                            if ab.damage_bonus > 0:
+                                dmg = pc.take_damage(piece.attack + ab.damage_bonus, piece.poke_type)
+                                events.append({"event": "aoe_hit", "target": pc.name, "damage": dmg})
+                    elif piece.role == ChessRole.ROOK:
+                        if pos[0] == r or pos[1] == c:
+                            dmg = pc.take_damage(piece.attack + ab.damage_bonus, piece.poke_type)
+                            events.append({"event": "aoe_hit", "target": pc.name, "damage": dmg})
+                    else:
+                        if abs(pos[0]-r) <= 1 and abs(pos[1]-c) <= 1:
+                            if ab.burn and not pc.status:
+                                pc.status = "burned"; pc.status_turns = 2
+                            dmg = pc.take_damage(piece.attack + ab.damage_bonus, piece.poke_type)
+                            events.append({"event": "aoe_hit", "target": pc.name, "damage": dmg})
             for pos in list(self.grid.keys()):
-                if self.grid.get(pos) and not self.grid[pos].is_alive:
-                    events.append({"event": "captured", "piece": self.grid[pos].name})
+                p2 = self.grid.get(pos)
+                if p2 and not p2.is_alive:
+                    events.append({"event": "captured", "piece": p2.name})
                     del self.grid[pos]
 
         return events
@@ -369,69 +371,55 @@ class Board:
         piece = self.get(pos)
         if not piece or piece.role != ChessRole.PAWN:
             return
-        if piece.team == "fire" and pos[0] == 0:
-            self.grid[pos] = FIRE_TEAM_FACTORY[ChessRole.QUEEN](team="fire")
-        elif piece.team == "water" and pos[0] == 7:
-            self.grid[pos] = WATER_TEAM_FACTORY[ChessRole.QUEEN](team="water")
+        factory1 = ALL_TEAM_FACTORIES.get(self.team1_type, FIRE_TEAM_FACTORY)
+        factory2 = ALL_TEAM_FACTORIES.get(self.team2_type, WATER_TEAM_FACTORY)
+        if piece.team == self.team1_name and pos[0] == 0:
+            self.grid[pos] = factory1[ChessRole.QUEEN](team=self.team1_name)
+        elif piece.team == self.team2_name and pos[0] == 7:
+            self.grid[pos] = factory2[ChessRole.QUEEN](team=self.team2_name)
 
-    # ─── Turn management ─────────────────────────────────────────────────
+    # ── Turn management ──────────────────────────────────────────────────
 
     def end_turn(self):
-        # Tick cooldowns and status for current team's pieces
         for pos, piece in self.grid.items():
             if piece and piece.team == self.turn:
                 piece.tick_cooldown()
-        # Expire terrain
         for pos in list(self.terrain.keys()):
             self.terrain_turns[pos] -= 1
             if self.terrain_turns[pos] <= 0:
                 del self.terrain[pos]; del self.terrain_turns[pos]
-
-        self.turn = "water" if self.turn == "fire" else "fire"
+        self.turn = self.team2_name if self.turn == self.team1_name else self.team1_name
         self.turn_number += 1
 
     def game_status(self) -> GameStatus:
-        fire_king = self.king_pos("fire")
-        water_king = self.king_pos("water")
-        if not fire_king and not water_king:
-            return GameStatus.DRAW
-        if not fire_king:
-            return GameStatus.WATER_WINS
-        if not water_king:
-            return GameStatus.FIRE_WINS
+        k1 = self.king_pos(self.team1_name)
+        k2 = self.king_pos(self.team2_name)
+        if not k1 and not k2: return GameStatus.DRAW
+        if not k1:            return GameStatus.TEAM2_WINS
+        if not k2:            return GameStatus.TEAM1_WINS
         return GameStatus.ONGOING
 
-    # ─── RL state representation ─────────────────────────────────────────
+    # ── RL state vector ──────────────────────────────────────────────────
 
     def to_state_vector(self) -> list:
-        """
-        Flat numeric state for RL:
-        For each cell (64 cells): [has_piece, team, role, hp_ratio, cooldown_ratio, status]
-        + turn indicator
-        Total: 64*6 + 1 = 385 features
-        """
         state = []
-        role_map = {None: 0, ChessRole.PAWN: 1, ChessRole.KNIGHT: 2,
-                    ChessRole.BISHOP: 3, ChessRole.ROOK: 4,
-                    ChessRole.QUEEN: 5, ChessRole.KING: 6}
-        status_map = {None: 0, "burned": 1, "frozen": 2}
-
+        role_map   = {None:0, ChessRole.PAWN:1, ChessRole.KNIGHT:2,
+                      ChessRole.BISHOP:3, ChessRole.ROOK:4,
+                      ChessRole.QUEEN:5, ChessRole.KING:6}
+        status_map = {None:0, "burned":1, "frozen":2}
         for r in range(8):
             for c in range(8):
                 piece = self.get((r, c))
                 if piece:
-                    state += [
-                        1,
-                        1 if piece.team == "fire" else -1,
-                        role_map[piece.role] / 6.0,
-                        piece.hp_ratio(),
-                        piece.ability_cooldown / max(1, piece.ability.cooldown_max),
-                        status_map[piece.status] / 2.0
-                    ]
+                    state += [1,
+                               1 if piece.team == self.team1_name else -1,
+                               role_map[piece.role] / 6.0,
+                               piece.hp_ratio(),
+                               piece.ability_cooldown / max(1, piece.ability.cooldown_max),
+                               status_map[piece.status] / 2.0]
                 else:
                     state += [0, 0, 0, 0, 0, 0]
-
-        state.append(1.0 if self.turn == "fire" else -1.0)
+        state.append(1.0 if self.turn == self.team1_name else -1.0)
         return state
 
     def clone(self) -> "Board":
@@ -443,10 +431,6 @@ class Board:
             row = []
             for c in range(8):
                 p = self.get((r, c))
-                if p:
-                    symbol = p.name[:3].upper()
-                    row.append(f"{p.team[0].upper()}{symbol}")
-                else:
-                    row.append("  .  ")
+                row.append(f"{p.team[0].upper()}{p.name[:3].upper()}" if p else "  .  ")
             lines.append(" | ".join(row))
         return "\n".join(lines)
